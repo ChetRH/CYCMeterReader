@@ -332,7 +332,7 @@
         <input type="checkbox" id="chkITOnly" style="display:none;">
 
         <div style="position:fixed; bottom:14px; left:50%; transform:translateX(-50%); font-size:12pt; color:#888; user-select:none; display:flex; align-items:center; gap:14px; padding-bottom:env(safe-area-inset-bottom, 0);">
-            <span style="cursor:pointer;" onclick="toggleITOnly()">Ver 1.8.3 &nbsp;12/20/2026</span>
+            <span style="cursor:pointer;" onclick="toggleITOnly()">Ver 1.8.4 &nbsp;12/20/2026</span>
             <span style="cursor:pointer; font-size:18pt; padding:6px 10px;" onclick="forceReload()" title="Reload latest version (clears cache)">🔄</span>
         </div>
     </div>
@@ -947,8 +947,71 @@
             }
         }
 
+        // ── Previous readings from the Meter Archive ──────────────
+        // Each Start New copies the finished sheet to "CYC Meter Archive YYYY-MM-DD HHMM.xlsx".
+        // A slip's previous reading is its most recent archived one: walk the archives newest
+        // first and keep the first reading found, so empty archives and skipped slips are fine.
+        // liveRows (Start New only) is the sheet just archived, used as the newest source.
+        // Returns the number of previous readings; keeps the cached ones if nothing was found.
+        async function loadPreviousFromArchives(headers, driveId, parentId, liveRows = null) {
+            const baseline = {};
+            let slipOrder = [], sources = 0;
+
+            const addRows = rows => {
+                // Find the column by its header — older archives have a Vessel Name column
+                const col = (rows[0] || []).indexOf('Current Reading');
+                if (col < 0) return;
+                const order = [];
+                let found = 0;
+                for (const row of rows.slice(1)) {
+                    const slip = (row[0] ?? '').toString().trim();
+                    const reading = row[col];
+                    if (!slip) continue;
+                    order.push(slip);
+                    if (reading === '' || reading === null || reading === undefined) continue;
+                    found++;
+                    if (baseline[slip] === undefined) baseline[slip] = reading;
+                }
+                if (!found) return;
+                sources++;
+                if (!slipOrder.length) slipOrder = order;
+            };
+            if (liveRows) addRows(liveRows);
+
+            try {
+                const api = `https://graph.microsoft.com/v1.0/drives/${driveId}/items`;
+                const kids = await fetch(`${api}/${parentId}/children?$filter=name eq 'Meter Archive'`, { headers });
+                const folder = kids.ok && ((await kids.json()).value || []).find(i => i.folder && i.name === 'Meter Archive');
+                const list = folder && await fetch(`${api}/${folder.id}/children?$top=500&$select=id,name`, { headers });
+                const files = list && list.ok ? ((await list.json()).value || []) : [];
+                const archives = files
+                    .filter(f => /^CYC Meter Archive \d{4}-\d\d-\d\d.*\.xlsx$/i.test(f.name))
+                    .sort((a, b) => b.name.localeCompare(a.name))
+                    .slice(0, 8);
+                for (const f of archives) {
+                    if (sources >= 3) break;
+                    try {
+                        const wb = `${api}/${f.id}/workbook/worksheets`;
+                        const ws = await fetch(wb, { headers });
+                        if (!ws.ok) throw new Error('HTTP ' + ws.status);
+                        const sheet = (await ws.json()).value[0].name;
+                        const range = await fetch(`${wb}('${encodeURIComponent(sheet)}')/range(address='A1:H122')`, { headers });
+                        if (!range.ok) throw new Error('HTTP ' + range.status);
+                        addRows((await range.json()).values || []);
+                    } catch (e) { console.warn(`Could not read ${f.name}:`, e.message); }
+                }
+            } catch (e) { console.warn('Meter Archive load failed:', e.message); }
+
+            const count = Object.keys(baseline).length;
+            if (count) {
+                saveBaseline(baseline);
+                saveSlipOrder(slipOrder);
+            }
+            return count;
+        }
+
         // ── Load baseline from SharePoint ─────────────────────────
-        // Baseline always comes from Electricity Report col H (locked for the billing cycle).
+        // Baseline (previous readings) comes from the Meter Archive.
         // Also pulls current-cycle readings from the meter file into localStorage.
         async function loadBaselineFromSharePoint() {
             if (!msalInstance || !msalAccount) return;
@@ -963,57 +1026,29 @@
                 const drivesRes = await fetch(`https://graph.microsoft.com/v1.0/sites/${siteId}/drives`, { headers });
                 const siteDrives = (await drivesRes.json()).value || [];
 
-                // ── Step 1: baseline from Electricity Report col H ──────
-                setHomeStatus('⏳ Loading previous readings from Electricity Report…');
-                let elecFileId = null, elecDriveId = null;
-                for (const drive of siteDrives) {
-                    const searchRes = await fetch(`https://graph.microsoft.com/v1.0/drives/${drive.id}/root/search(q='Electricity Report')`, { headers });
-                    if (!searchRes.ok) continue;
-                    const found = ((await searchRes.json()).value || []).find(f => f.name === ELEC_RPT_FILE);
-                    if (found) { elecFileId = found.id; elecDriveId = drive.id; break; }
-                }
-
-                let baselineCount = 0;
-                if (elecFileId) {
-                    const elecBase = `https://graph.microsoft.com/v1.0/drives/${elecDriveId}/items/${elecFileId}`;
-                    const elecSessionRes = await fetch(`${elecBase}/workbook/createSession`, {
-                        method: 'POST', headers, body: JSON.stringify({ persistChanges: false })
-                    });
-                    if (elecSessionRes.ok) {
-                        const elecSessionHeaders = { ...headers, 'workbook-session-id': (await elecSessionRes.json()).id };
-                        const elecRange = await fetch(
-                            `${elecBase}/workbook/worksheets('Sheet1')/range(address='B2:H115')`,
-                            { headers: elecSessionHeaders }
-                        );
-                        await fetch(`${elecBase}/workbook/closeSession`, { method: 'POST', headers: elecSessionHeaders });
-
-                        if (elecRange.ok) {
-                            const elecRows = (await elecRange.json()).values || [];
-                            const baseline = {};
-                            const slipOrder = [];
-                            for (const row of elecRows) {
-                                const slip    = (row[0] || '').toString().trim();
-                                const reading = row[6]; // col H — most recent billing cycle
-                                if (slip) slipOrder.push(slip);
-                                if (slip && reading !== '' && reading !== null) baseline[slip] = reading;
-                            }
-                            saveBaseline(baseline);
-                            saveSlipOrder(slipOrder);
-                            baselineCount = Object.keys(baseline).length;
-                        }
-                    }
-                }
-
-                // ── Step 2: current-cycle readings from meter file ───────
+                // ── Step 1: find the meter file ───────────────────────
                 setHomeStatus('⏳ Loading current cycle readings…');
-                let meterFileId = null, meterDriveId = null;
+                let meterFileId = null, meterDriveId = null, meterParentId = null;
                 for (const drive of siteDrives) {
                     const searchRes = await fetch(`https://graph.microsoft.com/v1.0/drives/${drive.id}/root/search(q='CYC Dock Meter Reading')`, { headers });
                     if (!searchRes.ok) continue;
                     const found = ((await searchRes.json()).value || []).find(f => f.name === EXCEL_FILE);
-                    if (found) { meterFileId = found.id; meterDriveId = drive.id; break; }
+                    if (found) { meterFileId = found.id; meterDriveId = drive.id; meterParentId = found.parentReference?.id; break; }
                 }
 
+                // ── Step 2: previous readings from the archived sheets ──
+                let baselineCount = 0;
+                if (meterFileId) {
+                    setHomeStatus('⏳ Loading previous readings from the archive…');
+                    if (!meterParentId) {
+                        const itemRes = await fetch(`https://graph.microsoft.com/v1.0/drives/${meterDriveId}/items/${meterFileId}`, { headers });
+                        if (itemRes.ok) meterParentId = (await itemRes.json()).parentReference?.id;
+                    }
+                    baselineCount = await loadPreviousFromArchives(headers, meterDriveId, meterParentId);
+                    setHomeStatus('⏳ Loading current cycle readings…');
+                }
+
+                // ── Step 3: current-cycle readings from the meter file ──
                 let loadedCount = 0;
                 if (meterFileId) {
                     const baseUrl = `https://graph.microsoft.com/v1.0/drives/${meterDriveId}/items/${meterFileId}`;
@@ -1059,6 +1094,10 @@
 
                 autoFillPrev();
                 renderCount();
+                if (!baselineCount) {
+                    showToast('⚠️ Could not load previous readings from the archive', true);
+                    return;
+                }
                 const msg = loadedCount > 0
                     ? `📋 Resumed — ${loadedCount} readings in progress`
                     : `📋 Ready — ${baselineCount} previous readings loaded`;
@@ -1300,6 +1339,7 @@
                 setHomeStatus('⏳ Reading current data…');
                 const readRes = await fetch(`${sheetBase}/range(address='A1:F122')`, { headers: sessionHeaders });
                 if (!readRes.ok) throw new Error('Could not read main sheet');
+                const finishedRows = (await readRes.json()).values || [];
 
                 // Archive file
                 setHomeStatus('⏳ Locating archive folder…');
@@ -1381,49 +1421,10 @@
 
                 await fetch(`${baseUrl}/workbook/closeSession`, { method: 'POST', headers: sessionHeaders });
 
-                // Load new baseline from Electricity Report
-                setHomeStatus('⏳ Loading previous readings from Electricity Report…');
-                let elecFileId = null, elecDriveId = null;
-                for (const drive of siteDrives) {
-                    const searchRes = await fetch(`https://graph.microsoft.com/v1.0/drives/${drive.id}/root/search(q='Electricity Report')`, { headers });
-                    if (!searchRes.ok) continue;
-                    const found = ((await searchRes.json()).value || []).find(f => f.name === ELEC_RPT_FILE);
-                    if (found) { elecFileId = found.id; elecDriveId = drive.id; break; }
-                }
-
-                if (!elecFileId) {
-                    showToast(`✅ Archived to "${archiveFileName}" — Electricity Report not found`, true);
-                    saveBaseline({});
-                } else {
-                    const elecBase = `https://graph.microsoft.com/v1.0/drives/${elecDriveId}/items/${elecFileId}`;
-                    const elecSessionRes = await fetch(`${elecBase}/workbook/createSession`, {
-                        method: 'POST', headers, body: JSON.stringify({ persistChanges: false })
-                    });
-                    if (!elecSessionRes.ok) throw new Error('Could not open Electricity Report session');
-                    const elecSessionHeaders = { ...headers, 'workbook-session-id': (await elecSessionRes.json()).id };
-
-                    const elecRange = await fetch(
-                        `${elecBase}/workbook/worksheets('Sheet1')/range(address='B2:H115')`,
-                        { headers: elecSessionHeaders }
-                    );
-                    await fetch(`${elecBase}/workbook/closeSession`, { method: 'POST', headers: elecSessionHeaders });
-
-                    if (!elecRange.ok) throw new Error('Could not read Electricity Report range');
-                    const elecRows = (await elecRange.json()).values || [];
-
-                    const baseline = {};
-                    const slipOrder = [];
-                    for (const row of elecRows) {
-                        const slip    = (row[0] || '').toString().trim();
-                        const reading = row[6]; // col H
-                        if (slip) slipOrder.push(slip);
-                        if (slip && reading !== '' && reading !== null) baseline[slip] = reading;
-                    }
-                    saveBaseline(baseline);
-                    saveSlipOrder(slipOrder);
-                    const count = Object.keys(baseline).length;
-                    showToast(`✅ Archived · ${count} previous readings loaded`);
-                }
+                // The sheet just archived becomes the previous readings
+                setHomeStatus('⏳ Loading previous readings…');
+                const count = await loadPreviousFromArchives(headers, driveId, parentId, finishedRows);
+                showToast(`✅ Archived · ${count} previous readings loaded`);
 
                 saveReadings([]);
                 autoFillPrev();
@@ -1521,7 +1522,7 @@
                     return d.length > 0 ? d.slice(0, -1) : '';
                 }
 
-                // Order rows to match Electricity Report; append any unknown slips at the end
+                // Keep the sheet's existing slip order; append any unknown slips at the end
                 const erOrder = getSlipOrder();
                 const canonicalSlips = erOrder.length > 0 ? [...erOrder] : [...walkOrder];
                 [...walkOrder, ...Object.keys(excelMap)].forEach(slip => {
@@ -1561,8 +1562,8 @@
                 await fetch(`${baseUrl}/workbook/closeSession`, { method: 'POST', headers: sessionHeaders });
 
                 // Baseline is intentionally NOT updated here — it is locked to the
-                // Electricity Report values for the entire billing cycle.
-                // Only Start New Month / Resume reload the baseline from Electricity Report.
+                // archived values for the entire billing cycle.
+                // Only Start New Month / Resume reload the baseline from the archive.
 
                 if (silent) {
                     console.log(`[auto-sync] ${rows.length - 1} slips written to SharePoint`);
